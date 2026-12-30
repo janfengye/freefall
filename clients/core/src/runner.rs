@@ -222,7 +222,16 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// Polled between brain messages: true once a window of the target was
+    /// mapped or unmapped since the last poll (X11: minimized, or moved to
+    /// another desktop). The run captures at once instead of at the next
+    /// regular check, so a hidden window's hold reaches the brain within a
+    /// read, not up to a second later (public #3401). None: regular checks only.
+    pub window_changed: Option<WindowChanged>,
 }
+
+/// See [`RunHooks::window_changed`].
+pub type WindowChanged = Box<dyn FnMut() -> bool>;
 
 impl RunHooks {
     /// The hooks of a `--fake` run: the fake target, no user input, no
@@ -233,6 +242,7 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            window_changed: None,
         }
     }
 }
@@ -352,7 +362,13 @@ pub fn run_with_output(
     }
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
+    let outcome = wait_for_task_watching(
+        &mut c,
+        Duration::from_secs(a.seconds),
+        || start.elapsed(),
+        &mut *window_changed,
+    );
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -490,10 +506,14 @@ impl OwnTask {
 /// error when the brain stopped it or `budget` ran out. Another task's done
 /// or stop never ends the run. Polls take the remaining budget, so a huge
 /// `--seconds` never overflows an `Instant`.
-fn wait_for_task<T: Transport>(
+///
+/// Captures as soon as `window_changed` says a window of the target was
+/// mapped or unmapped ([`RunHooks::window_changed`]).
+fn wait_for_task_watching<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    window_changed: &mut dyn FnMut() -> bool,
 ) -> Result<(), String> {
     // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
     const REPAINT: Duration = Duration::from_millis(250);
@@ -553,6 +573,11 @@ fn wait_for_task<T: Transport>(
             };
             response = Some(now.saturating_add(delay));
         }
+        if window_changed() {
+            // Minimized or moved away: the capture finds no window and sends
+            // the hold. Still never two frames back to back (`due`).
+            response = Some(response.map_or(now, |at| at.min(now)));
+        }
         if now >= due(response) {
             c.poll_user()?;
             if c.stopped() {
@@ -568,6 +593,16 @@ fn wait_for_task<T: Transport>(
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+/// [`wait_for_task_watching`] with regular checks only.
+#[cfg(test)]
+fn wait_for_task<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    wait_for_task_watching(c, budget, elapsed, &mut || false)
 }
 
 #[cfg(test)]
@@ -1502,6 +1537,130 @@ mod tests {
         wait_for_task(&mut c, Duration::from_secs(2), || now.get()).unwrap();
         drop(c);
         frames
+    }
+
+    // public #3401: a Private-mode target minimized (or moved to another
+    // desktop) at `away_ms`. Returns when each frame and the hold went out,
+    // in ms on the runner's clock. With `watch`, the X11 unmap reaches the
+    // run loop through `RunHooks::window_changed` (stubbed here).
+    fn hold_times(away_ms: Option<u64>, watch: bool, spurious_ms: Option<u64>) -> (Vec<u128>, Vec<u128>) {
+        use crate::protocol::{encode, ev};
+        use crate::transport::Incoming;
+        use serde_json::json;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct Script {
+            now: Rc<Cell<Duration>>,
+            created: Option<String>,
+            away: Option<Duration>,
+            windows: Rc<RefCell<Vec<WindowInfo>>>,
+            unmapped: Rc<Cell<bool>>,
+            frames: Rc<RefCell<Vec<u128>>>,
+            holds: Rc<RefCell<Vec<u128>>>,
+        }
+        impl Transport for Script {
+            fn send_text(&mut self, text: String) -> Result<(), String> {
+                if text.contains("\"frames_held\":\"") {
+                    self.holds.borrow_mut().push(self.now.get().as_millis());
+                }
+                Ok(())
+            }
+            fn send_binary(&mut self, _: Vec<u8>) -> Result<(), String> {
+                self.frames.borrow_mut().push(self.now.get().as_millis());
+                Ok(())
+            }
+            fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+                if let Some(created) = self.created.take() {
+                    return Ok(Some(Incoming::Text(created)));
+                }
+                let until = self.now.get() + timeout;
+                // The window manager unmaps the frame: the window list says
+                // so from now on, and the X server queues an UnmapNotify.
+                if let Some(at) = self.away.filter(|at| *at <= until) {
+                    self.away = None;
+                    self.now.set(at);
+                    self.windows.borrow_mut().clear();
+                    self.unmapped.set(true);
+                    return Ok(None);
+                }
+                self.now.set(until);
+                Ok(None)
+            }
+        }
+
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let now = Rc::new(Cell::new(Duration::ZERO));
+        let unmapped = Rc::new(Cell::new(false));
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        let holds = Rc::new(RefCell::new(Vec::new()));
+        let t = Script {
+            now: now.clone(),
+            created: Some(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session":"s_1","brain":"test"}),
+            )),
+            away: away_ms.map(Duration::from_millis),
+            windows: h.windows.clone(),
+            unmapped: unmapped.clone(),
+            frames: frames.clone(),
+            holds: holds.clone(),
+        };
+        let mut cfg = ClientConfig::new("test");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, t, backends);
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        let clock = now.clone();
+        let mut spurious = spurious_ms.map(Duration::from_millis);
+        let mut window_changed = move || {
+            if spurious.is_some_and(|at| clock.get() >= at) {
+                spurious = None;
+                return true; // a map event while the window stays visible
+            }
+            unmapped.replace(false)
+        };
+        let budget = Duration::from_millis(1600);
+        let outcome = if watch {
+            wait_for_task_watching(&mut c, budget, || now.get(), &mut window_changed)
+        } else {
+            wait_for_task(&mut c, budget, || now.get())
+        };
+        assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
+        drop(c);
+        (frames.take(), holds.take())
+    }
+
+    #[test]
+    fn a_minimized_target_is_held_at_the_unmap_not_at_the_next_regular_check() {
+        // Without the watch the hold waits for the one-second check: for that
+        // long observe returned the old picture as current (public #3401).
+        assert_eq!(hold_times(Some(300), false, None), (vec![0], vec![1000]));
+        // The unmap the X server reports at once captures right away.
+        let (frames, holds) = hold_times(Some(300), true, None);
+        assert_eq!(frames, [0]);
+        assert_eq!(holds.len(), 1, "{holds:?}");
+        assert!(holds[0] <= 400, "held at {} ms, not at the unmap (300 ms)", holds[0]);
+    }
+
+    #[test]
+    fn a_still_visible_target_keeps_its_regular_frames_with_the_watch() {
+        // Nothing changes on screen: the same frames as without the watch,
+        // and never a hold for a window that is only still.
+        assert_eq!(hold_times(None, true, None), hold_times(None, false, None));
+        assert_eq!(hold_times(None, true, None), (vec![0, 1000], vec![]));
+        // A map event on a visible window captures it, one repaint after the
+        // last frame at the earliest, keeps the regular check and holds nothing.
+        let (frames, holds) = hold_times(None, true, Some(100));
+        assert_eq!(frames, [0, 250, 1000]);
+        assert!(holds.is_empty(), "{holds:?}");
     }
 
     #[test]
